@@ -7,8 +7,8 @@ import net.fabricmc.loader.api.FabricLoader;
 
 public class Config {
     public static volatile boolean enabled = true;
-    public static volatile int seconds = 30, fps = 20, scale = 2;
-    private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("quickclip.properties");
+    public static volatile int seconds = 30, fps = 15, height = 360;
+    private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("quickclip2.properties");
 
     static {
         Properties p = new Properties();
@@ -16,8 +16,8 @@ public class Config {
             p.load(in);
             enabled = Boolean.parseBoolean(p.getProperty("enabled", "true"));
             seconds = Math.clamp(Integer.parseInt(p.getProperty("seconds", "30")), 15, 120);
-            fps = Math.clamp(Integer.parseInt(p.getProperty("fps", "20")), 10, 30);
-            scale = Math.clamp(Integer.parseInt(p.getProperty("scale", "2")), 1, 4);
+            fps = Math.clamp(Integer.parseInt(p.getProperty("fps", "15")), 10, 30);
+            height = Math.clamp(Integer.parseInt(p.getProperty("height", "360")), 360, 720);
         } catch (IOException | NumberFormatException ignored) {
         }
     }
@@ -27,7 +27,7 @@ public class Config {
         p.setProperty("enabled", "" + enabled);
         p.setProperty("seconds", "" + seconds);
         p.setProperty("fps", "" + fps);
-        p.setProperty("scale", "" + scale);
+        p.setProperty("height", "" + height);
         try (OutputStream out = Files.newOutputStream(FILE)) {
             p.store(out, null);
         } catch (IOException ignored) {

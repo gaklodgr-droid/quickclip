@@ -1,8 +1,8 @@
 package quickclip;
 
-import com.mojang.blaze3d.pipeline.RenderTarget;
-import com.mojang.blaze3d.platform.NativeImage;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
+import java.nio.ByteBuffer;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.*;
@@ -13,8 +13,13 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.imageio.ImageIO;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.Screenshot;
 import net.minecraft.network.chat.Component;
+import org.lwjgl.BufferUtils;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL12;
+import org.lwjgl.opengl.GL15;
+import org.lwjgl.opengl.GL21;
+import org.lwjgl.opengl.GL30;
 
 public class Recorder {
     private record Frame(long time, byte[] jpeg, int width, int height) {}
@@ -33,54 +38,121 @@ public class Recorder {
     private static final AtomicInteger waiting = new AtomicInteger();
     private static long last;
 
+    private static final int[] buffers = new int[2];
+    private static final long[] times = new long[2];
+    private static int fbo, texture, width, height, slot;
+    private static ByteBuffer pixels;
+
+    public static Path folder() {
+        return Path.of(System.getProperty("user.home"), "Videos", "MinecraftClips");
+    }
+
     // Called once per frame on the render thread
     public static void capture(Minecraft mc) {
         if (!Config.enabled || mc.level == null) return;
         long now = System.nanoTime();
-        // Skip frames if the PC can't keep up
         if (now - last < 1_000_000_000L / Config.fps || waiting.get() >= 2) return;
         last = now;
 
-        RenderTarget target = mc.getMainRenderTarget();
-        int scale = Config.scale;
-        boolean fits = target.width % scale == 0 && target.height % scale == 0;
-        int gpuScale = fits ? scale : 1;
-        int rest = fits ? 1 : scale;
-        waiting.incrementAndGet();
-        Screenshot.takeScreenshot(target, gpuScale, image -> {
-            int w = image.getWidth(), h = image.getHeight();
-            int[] pixels;
-            try (image) {
-                pixels = image.getPixelsABGR();
-            }
+        int srcW = mc.getWindow().getWidth(), srcH = mc.getWindow().getHeight();
+        if (srcW < 64 || srcH < 64) return;
+        int h = Math.min(Config.height, srcH) & ~1;
+        int w = (int) ((long) srcW * h / srcH) & ~3;
+
+        // Remember the game's graphics settings so they can be put back
+        int read = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        int draw = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        int tex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        int pack = GL11.glGetInteger(GL21.GL_PIXEL_PACK_BUFFER_BINDING);
+        int row = GL11.glGetInteger(GL11.GL_PACK_ROW_LENGTH);
+        int align = GL11.glGetInteger(GL11.GL_PACK_ALIGNMENT);
+        int skipX = GL11.glGetInteger(GL11.GL_PACK_SKIP_PIXELS);
+        int skipY = GL11.glGetInteger(GL11.GL_PACK_SKIP_ROWS);
+        boolean scissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+
+        if (w != width || h != height) resize(w, h);
+
+        GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
+        GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 4);
+        GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
+        GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
+
+        // Shrink on the graphics card
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, fbo);
+        GL30.glBlitFramebuffer(0, 0, srcW, srcH, 0, 0, w, h, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
+
+        // Start copying this frame; it is collected next time so the game never waits
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, fbo);
+        GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, buffers[slot]);
+        GL11.glReadPixels(0, 0, w, h, GL12.GL_BGR, GL11.GL_UNSIGNED_BYTE, 0L);
+        times[slot] = now;
+        slot ^= 1;
+
+        if (times[slot] != 0) {
+            GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, buffers[slot]);
+            pixels.clear();
+            GL15.glGetBufferSubData(GL21.GL_PIXEL_PACK_BUFFER, 0L, pixels);
+            byte[] data = new byte[w * h * 3];
+            pixels.get(data);
+            long time = times[slot];
+            waiting.incrementAndGet();
             worker.execute(() -> {
                 try {
-                    encode(now, pixels, w, h, rest);
+                    encode(time, data, w, h);
                 } finally {
                     waiting.decrementAndGet();
                 }
             });
-        });
+        }
+
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, read);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, draw);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, tex);
+        GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, pack);
+        GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, row);
+        GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, align);
+        GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, skipX);
+        GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, skipY);
+        if (scissor) GL11.glEnable(GL11.GL_SCISSOR_TEST);
     }
 
-    private static void encode(long time, int[] pixels, int w, int h, int step) {
-        int outW = w / step, outH = h / step;
-        int[] rgb = new int[outW * outH];
-        for (int y = 0; y < outH; y++) {
-            for (int x = 0; x < outW; x++) {
-                int p = pixels[y * step * w + x * step];
-                rgb[y * outW + x] = (p & 0xFF) << 16 | (p & 0xFF00) | (p >> 16 & 0xFF);
-            }
+    private static void resize(int w, int h) {
+        if (fbo == 0) {
+            fbo = GL30.glGenFramebuffers();
+            texture = GL11.glGenTextures();
+            buffers[0] = GL15.glGenBuffers();
+            buffers[1] = GL15.glGenBuffers();
         }
-        BufferedImage out = new BufferedImage(outW, outH, BufferedImage.TYPE_INT_RGB);
-        out.setRGB(0, 0, outW, outH, rgb, 0, outW);
+        width = w;
+        height = h;
+        times[0] = times[1] = 0;
+        pixels = BufferUtils.createByteBuffer(w * h * 3);
+        GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, texture);
+        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGB8, w, h, 0, GL11.GL_RGB, GL11.GL_UNSIGNED_BYTE, 0L);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, fbo);
+        GL30.glFramebufferTexture2D(GL30.GL_DRAW_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, texture, 0);
+        for (int buffer : buffers) {
+            GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, buffer);
+            GL15.glBufferData(GL21.GL_PIXEL_PACK_BUFFER, (long) w * h * 3, GL15.GL_STREAM_READ);
+        }
+    }
+
+    private static void encode(long time, byte[] data, int w, int h) {
+        BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
+        byte[] target = ((DataBufferByte) out.getRaster().getDataBuffer()).getData();
+        // OpenGL gives the rows upside down
+        for (int y = 0; y < h; y++) {
+            System.arraycopy(data, (h - 1 - y) * w * 3, target, y * w * 3, w * 3);
+        }
         try {
-            ByteArrayOutputStream data = new ByteArrayOutputStream();
-            ImageIO.write(out, "jpg", data);
-            Frame frame = new Frame(time, data.toByteArray(), outW, outH);
+            ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+            ImageIO.write(out, "jpg", jpeg);
+            Frame frame = new Frame(time, jpeg.toByteArray(), w, h);
             Frame newest = frames.peekLast();
-            // A resized window starts a new recording
-            if (newest != null && (newest.width != outW || newest.height != outH)) reset();
+            if (newest != null && (newest.width != w || newest.height != h)) reset();
             frames.add(frame);
             bytes += frame.jpeg.length;
             while (!frames.isEmpty() && (time - frames.peekFirst().time > Config.seconds * 1_000_000_000L || bytes > MAX_BYTES)) {
@@ -100,7 +172,7 @@ public class Recorder {
     }
 
     public static void saveClip(Minecraft mc) {
-        Path folder = mc.gameDirectory.toPath().resolve("clips");
+        Path folder = folder();
         worker.execute(() -> {
             String message;
             try {
@@ -113,7 +185,7 @@ public class Recorder {
                     for (Frame f : frames) list.add(f.jpeg);
                     double length = (frames.peekLast().time - frames.peekFirst().time) / 1e9;
                     Avi.write(folder.resolve(name), list, frames.peekLast().width, frames.peekLast().height, (list.size() - 1) / length);
-                    message = "Saved clips/" + name;
+                    message = "Saved " + folder.resolve(name);
                 }
             } catch (IOException e) {
                 message = "Could not save the clip: " + e.getMessage();
