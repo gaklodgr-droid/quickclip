@@ -11,7 +11,11 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageWriteParam;
+import javax.imageio.ImageWriter;
+import javax.imageio.stream.ImageOutputStream;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import org.lwjgl.BufferUtils;
@@ -149,7 +153,16 @@ public class Recorder {
         }
         try {
             ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
-            ImageIO.write(out, "jpg", jpeg);
+            ImageWriter writer = ImageIO.getImageWritersByFormatName("jpg").next();
+            ImageWriteParam settings = writer.getDefaultWriteParam();
+            settings.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+            settings.setCompressionQuality(Config.quality / 100f);
+            try (ImageOutputStream stream = ImageIO.createImageOutputStream(jpeg)) {
+                writer.setOutput(stream);
+                writer.write(null, new IIOImage(out, null, null), settings);
+            } finally {
+                writer.dispose();
+            }
             Frame frame = new Frame(time, jpeg.toByteArray(), w, h);
             Frame newest = frames.peekLast();
             if (newest != null && (newest.width != w || newest.height != h)) reset();
