@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "quickclip",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "name": "Quick Clip",
   "description": "Press F8 to save the last moments. Press J for options.",
   "environment": "client",

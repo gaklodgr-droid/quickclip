@@ -28,7 +28,16 @@ import org.lwjgl.opengl.GL30;
 public class Recorder {
     private record Frame(long time, byte[] jpeg, int width, int height) {}
 
-    private static final long MAX_BYTES = 300L * 1024 * 1024;
+    // Several threads compress pictures; "worker" keeps them in order
+    private static final int THREADS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+    private static final ExecutorService encoders = Executors.newFixedThreadPool(THREADS, task -> {
+        Thread t = new Thread(task, "quickclip-encoder");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        return t;
+    });
+    // Shown in the menu
+    public static volatile double bufferedSeconds, bufferedMB;
     // Only the worker thread touches these
     private static final ArrayDeque<Frame> frames = new ArrayDeque<>();
     private static long bytes;
@@ -55,12 +64,13 @@ public class Recorder {
     public static void capture(Minecraft mc) {
         if (!Config.enabled || mc.level == null) return;
         long now = System.nanoTime();
-        if (now - last < 1_000_000_000L / Config.fps || waiting.get() >= 2) return;
-        last = now;
+        if (now < last || waiting.get() > THREADS) return;
+        long gap = 1_000_000_000L / Config.fps;
+        last = Math.max(last + gap, now);
 
         int srcW = mc.getWindow().getWidth(), srcH = mc.getWindow().getHeight();
         if (srcW < 64 || srcH < 64) return;
-        int h = Math.min(Config.height, srcH) & ~1;
+        int h = (Config.height == 0 ? srcH : Math.min(Config.height, srcH)) & ~1;
         int w = (int) ((long) srcW * h / srcH) & ~3;
 
         // Remember the game's graphics settings so they can be put back
@@ -102,9 +112,11 @@ public class Recorder {
             pixels.get(data);
             long time = times[slot];
             waiting.incrementAndGet();
+            Future<Frame> encoded = encoders.submit(() -> encode(time, data, w, h));
             worker.execute(() -> {
                 try {
-                    encode(time, data, w, h);
+                    add(encoded.get());
+                } catch (InterruptedException | ExecutionException ignored) {
                 } finally {
                     waiting.decrementAndGet();
                 }
@@ -144,40 +156,45 @@ public class Recorder {
         }
     }
 
-    private static void encode(long time, byte[] data, int w, int h) {
+    private static Frame encode(long time, byte[] data, int w, int h) throws IOException {
         BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_3BYTE_BGR);
         byte[] target = ((DataBufferByte) out.getRaster().getDataBuffer()).getData();
         // OpenGL gives the rows upside down
         for (int y = 0; y < h; y++) {
             System.arraycopy(data, (h - 1 - y) * w * 3, target, y * w * 3, w * 3);
         }
-        try {
-            ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
-            ImageWriter writer = ImageIO.getImageWritersByFormatName("jpg").next();
-            ImageWriteParam settings = writer.getDefaultWriteParam();
-            settings.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-            settings.setCompressionQuality(Config.quality / 100f);
-            try (ImageOutputStream stream = ImageIO.createImageOutputStream(jpeg)) {
-                writer.setOutput(stream);
-                writer.write(null, new IIOImage(out, null, null), settings);
-            } finally {
-                writer.dispose();
-            }
-            Frame frame = new Frame(time, jpeg.toByteArray(), w, h);
-            Frame newest = frames.peekLast();
-            if (newest != null && (newest.width != w || newest.height != h)) reset();
-            frames.add(frame);
-            bytes += frame.jpeg.length;
-            while (!frames.isEmpty() && (time - frames.peekFirst().time > Config.seconds * 1_000_000_000L || bytes > MAX_BYTES)) {
-                bytes -= frames.removeFirst().jpeg.length;
-            }
-        } catch (IOException ignored) {
+        ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
+        ImageWriter writer = ImageIO.getImageWritersByFormatName("jpg").next();
+        ImageWriteParam settings = writer.getDefaultWriteParam();
+        settings.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+        settings.setCompressionQuality(Config.quality / 100f);
+        try (ImageOutputStream stream = ImageIO.createImageOutputStream(jpeg)) {
+            writer.setOutput(stream);
+            writer.write(null, new IIOImage(out, null, null), settings);
+        } finally {
+            writer.dispose();
         }
+        return new Frame(time, jpeg.toByteArray(), w, h);
+    }
+
+    private static void add(Frame frame) {
+        Frame newest = frames.peekLast();
+        if (newest != null && (newest.width != frame.width || newest.height != frame.height)) reset();
+        frames.add(frame);
+        bytes += frame.jpeg.length;
+        // Never use more than a third of the game's memory
+        long limit = Math.min(Config.memory * 1024L * 1024L, Runtime.getRuntime().maxMemory() / 3);
+        while (!frames.isEmpty() && (frame.time - frames.peekFirst().time > Config.seconds * 1_000_000_000L || bytes > limit)) {
+            bytes -= frames.removeFirst().jpeg.length;
+        }
+        bufferedSeconds = frames.isEmpty() ? 0 : (frame.time - frames.peekFirst().time) / 1e9;
+        bufferedMB = bytes / 1048576.0;
     }
 
     private static void reset() {
         frames.clear();
         bytes = 0;
+        bufferedSeconds = bufferedMB = 0;
     }
 
     public static void clear() {
